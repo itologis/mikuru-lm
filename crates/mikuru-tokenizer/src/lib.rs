@@ -192,7 +192,9 @@ pub fn format_user_prompt(user_message: &str) -> TokenizerResult<String> {
 
 /// Converts a structured conversation into the text format consumed by the tokenizer.
 ///
-/// Speaker roles and conversation boundaries are preserved using explicit markers.
+/// Every assistant turn ends with EOS so generation can stop at the response
+/// boundary. A conversation ending with a user message is left open: adding
+/// EOS there would teach the model to stop instead of answering that user.
 pub fn format_conversation(example: &ConversationExample) -> String {
     let mut formatted = String::from(BOS_TOKEN);
 
@@ -201,10 +203,12 @@ pub fn format_conversation(example: &ConversationExample) -> String {
         formatted.push_str(message.role.trim());
         formatted.push_str(": ");
         formatted.push_str(&message.content);
-    }
 
-    formatted.push('\n');
-    formatted.push_str(EOS_TOKEN);
+        if message.role.trim() == "assistant" {
+            formatted.push('\n');
+            formatted.push_str(EOS_TOKEN);
+        }
+    }
 
     formatted
 }
@@ -243,6 +247,43 @@ mod tests {
         assert_eq!(
             format_conversation(&example),
             "<|bos|>\nuser: Hello, Mikuru!\nassistant: Hello there!\n<|eos|>"
+        );
+    }
+
+    #[test]
+    fn inserts_eos_after_assistant_turn_without_closing_final_user_message() {
+        let example = ConversationExample {
+            id: "multi-turn-eos-test".to_owned(),
+            messages: vec![
+                ConversationMessage {
+                    role: "user".to_owned(),
+                    content: "First question".to_owned(),
+                },
+                ConversationMessage {
+                    role: "assistant".to_owned(),
+                    content: "First answer".to_owned(),
+                },
+                ConversationMessage {
+                    role: "user".to_owned(),
+                    content: "Follow-up question".to_owned(),
+                },
+            ],
+            language: "en".to_owned(),
+            category: "general".to_owned(),
+            source_dataset: "test".to_owned(),
+            source_record_id: "multi-turn-eos-test".to_owned(),
+            source_url: "N/A".to_owned(),
+            license: "Project Internal".to_owned(),
+            synthetic: true,
+            split: Some("test".to_owned()),
+            references: Vec::new(),
+            source_message_ids: Vec::new(),
+            provenance_note: "Assistant turn boundary regression test.".to_owned(),
+        };
+
+        assert_eq!(
+            format_conversation(&example),
+            "<|bos|>\nuser: First question\nassistant: First answer\n<|eos|>\nuser: Follow-up question"
         );
     }
 

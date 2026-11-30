@@ -43,6 +43,9 @@ use mikuru_transformer::{TransformerConfig, TransformerModel};
 
 pub type TrainerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Forward-only evaluation can use larger batches than the training micro-batch.
+const EVALUATION_BATCH_SIZE: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct TrainerConfig {
     pub epochs: usize,
@@ -463,6 +466,11 @@ fn evaluate_loss(
         ));
     }
 
+    // Use a validation snapshot without autodiff. Forward-only evaluation never
+    // calls backward(), so using the training model would keep extending its
+    // autodiff graph across batches and steadily retain memory.
+    let validation_model = model.valid();
+
     let mut weighted_loss_sum = 0.0f64;
     let mut total_weight = 0usize;
 
@@ -482,7 +490,7 @@ fn evaluate_loss(
             let (inputs, targets, batch_count, sequence_length) =
                 build_batch(batch, pad_id, device)?;
 
-            let logits = model
+            let logits = validation_model
                 .forward(inputs)
                 .map_err(io::Error::other)?
                 .reshape([batch_count * sequence_length, vocab_size]);
@@ -729,7 +737,7 @@ pub fn train_jsonl_with_validation(
     // this is numerically identical to the old first-epoch loss; on the
     // mini-batch path it reports the whole dataset instead of one batch.
     // Bound evaluation memory independently of the training batch policy.
-    let evaluation_batch_size = config.batch_size.unwrap_or(16);
+    let evaluation_batch_size = EVALUATION_BATCH_SIZE;
 
     let initial_loss = Some(evaluate_loss(
         &model,
@@ -1485,6 +1493,10 @@ pub fn generate_from_checkpoint_with_sampling(
         .try_load_file(&checkpoint_path)
         .map_err(io::Error::other)?;
 
+    // Generation is inference-only. Disable autodiff so each token step does
+    // not retain a forward graph that will never be used for backpropagation.
+    let model = model.valid();
+
     let prompt_tokens = context_ids.len();
     let mut generated_ids = Vec::with_capacity(max_new_tokens);
     let mut stop_reason = GenerationStop::TokenLimit;
@@ -2166,6 +2178,69 @@ mod tests {
             error.to_string().contains("declares split"),
             "error should explain the conflict: {error}"
         );
+
+        fs::remove_dir_all(dir).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn checkpoint_continuation_accumulates_training_metadata() {
+        let dir = temp_dir("continuation-metadata");
+        let records = vec![
+            conversation(
+                "train-1",
+                Some("train"),
+                "Hello, Mikuru!",
+                "Hello! What shall we explore today?",
+            ),
+            conversation(
+                "validation-1",
+                Some("validation"),
+                "How are you today?",
+                "I'm doing well, thank you.",
+            ),
+        ];
+        let input = dir.join("dataset.jsonl");
+        write_jsonl(&input, &records).expect("dataset should be written");
+        let tokenizer = build_tokenizer(&dir, &records);
+        let source = dir.join("source-model");
+        let output = dir.join("continued-model");
+
+        train_jsonl(&input, &tokenizer, &source, &test_config(1))
+            .expect("initial training should succeed");
+
+        let source_metadata: serde_json::Value = serde_json::from_slice(
+            &fs::read(source.with_extension("json")).expect("source metadata should be readable"),
+        )
+        .expect("source metadata should parse");
+        let source_wall_time = source_metadata["total_train_time_s"]
+            .as_f64()
+            .expect("source wall time should be recorded");
+
+        continue_training_from_checkpoint(&source, &output, 1)
+            .expect("checkpoint continuation should succeed");
+
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.with_extension("json"))
+                .expect("continued metadata should be readable"),
+        )
+        .expect("continued metadata should parse");
+
+        assert_eq!(metadata["train_loss_history"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            metadata["validation_loss_history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(metadata["step_losses"].as_array().unwrap().len(), 2);
+        assert_eq!(metadata["total_steps"].as_u64(), Some(2));
+        assert_eq!(metadata["epochs_attempted"].as_u64(), Some(2));
+        assert_eq!(metadata["last_run_steps"].as_u64(), Some(1));
+        assert_eq!(metadata["last_run_epochs"].as_u64(), Some(1));
+        assert!(metadata["total_train_time_s"].as_f64().unwrap() >= source_wall_time);
+        assert!(metadata["step_time_ms_mean"].as_f64().is_some());
+        assert!(metadata["epoch_time_s_mean"].as_f64().is_some());
 
         fs::remove_dir_all(dir).expect("temporary directory should be removed");
     }

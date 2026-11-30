@@ -163,7 +163,7 @@ pub fn continue_training_from_checkpoint(
         .into());
     }
 
-    let evaluation_batch_size = config.batch_size.unwrap_or(16);
+    let evaluation_batch_size = EVALUATION_BATCH_SIZE;
 
     let model = TransformerModel::new(&model_config, &device).map_err(io::Error::other)?;
     let mut model = model
@@ -233,6 +233,16 @@ pub fn continue_training_from_checkpoint(
     let mut best_epoch = completed_epochs;
     let mut epochs_attempted = 0usize;
     let mut stopped_early = false;
+    let mut step_losses = Vec::new();
+    let mut train_loss_history = Vec::new();
+    let mut validation_loss_history = Vec::new();
+    let mut steps_completed = 0usize;
+    let mut step_time_total_ms = 0.0f64;
+    let mut step_time_max_ms = 0.0f64;
+    let mut epoch_time_total_s = 0.0f64;
+    let mut epoch_time_max_s = 0.0f64;
+    let cpu_ticks_start = process_cpu_ticks();
+    let wall_start = Instant::now();
 
     if let Some(validation_loss) = initial_validation_loss {
         let _ = early_stopping.observe(validation_loss);
@@ -251,6 +261,7 @@ pub fn continue_training_from_checkpoint(
 
     for local_epoch in 1..=additional_epochs {
         let global_epoch = completed_epochs + local_epoch;
+        let epoch_start = Instant::now();
 
         let order = match config.batch_size {
             None => (0..train_sequences.len()).collect::<Vec<_>>(),
@@ -275,6 +286,7 @@ pub fn continue_training_from_checkpoint(
             let (inputs, targets, batch_size, sequence_length) =
                 build_batch(&batch, pad_id, &device)?;
 
+            let step_start = Instant::now();
             let logits = model
                 .forward(inputs)
                 .map_err(io::Error::other)?
@@ -291,9 +303,15 @@ pub fn continue_training_from_checkpoint(
                 .into());
             }
 
+            step_losses.push(loss_value);
             let gradients = loss.backward();
             let gradients = GradientsParams::from_grads(gradients, &model);
             model = optimizer.step(config.learning_rate, model, gradients);
+
+            let step_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+            step_time_total_ms += step_ms;
+            step_time_max_ms = step_time_max_ms.max(step_ms);
+            steps_completed += 1;
 
             weighted_loss_sum += f64::from(loss_value) * weight as f64;
             weight_sum += weight;
@@ -309,6 +327,10 @@ pub fn continue_training_from_checkpoint(
 
         let epoch_loss = (weighted_loss_sum / weight_sum as f64) as f32;
         epochs_attempted = local_epoch;
+        train_loss_history.push(epoch_loss);
+        let epoch_seconds = epoch_start.elapsed().as_secs_f64();
+        epoch_time_total_s += epoch_seconds;
+        epoch_time_max_s = epoch_time_max_s.max(epoch_seconds);
 
         if validation_sequences.is_empty() {
             println!("[Epoch {global_epoch}/{total_epochs}] train loss: {epoch_loss:.5}");
@@ -324,6 +346,7 @@ pub fn continue_training_from_checkpoint(
             &loss_function,
             evaluation_batch_size,
         )?;
+        validation_loss_history.push(validation_loss);
 
         match early_stopping.observe(validation_loss) {
             EarlyStoppingDecision::Improved => {
@@ -420,9 +443,123 @@ pub fn continue_training_from_checkpoint(
     // With validation, keep the best model and matching optimizer state
     // already saved during the baseline or an improving epoch.
 
-    // Preserve all source metadata fields and update only the continuation data.
+    let wall_seconds = wall_start.elapsed().as_secs_f64();
+    let cpu_utilization_percent = match (cpu_ticks_start, process_cpu_ticks()) {
+        (Some(start), Some(end)) if wall_seconds > 0.0 && end >= start => {
+            Some(((end - start) as f64 / 100.0 / wall_seconds * 100.0) as f32)
+        }
+        _ => None,
+    };
+    let peak_rss_kb = status_kb("VmHWM");
+    let swap_kb = status_kb("VmSwap");
+    let step_time_ms_mean =
+        (steps_completed > 0).then(|| (step_time_total_ms / steps_completed as f64) as f32);
+    let step_time_ms_max = (steps_completed > 0).then_some(step_time_max_ms as f32);
+    let epoch_time_s_mean =
+        (epochs_attempted > 0).then(|| epoch_time_total_s / epochs_attempted as f64);
+    let epoch_time_s_max = (epochs_attempted > 0).then_some(epoch_time_max_s);
+
+    // Preserve source metadata while extending histories and cumulative counters.
     let mut output_metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&source_metadata_path)?)?;
+    let mut combined_train_history = output_metadata["train_loss_history"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_f64().map(|v| v as f32))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    combined_train_history.extend(train_loss_history);
+    output_metadata["train_loss_history"] = serde_json::json!(combined_train_history);
+
+    let mut combined_validation_history = output_metadata["validation_loss_history"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_f64().map(|v| v as f32))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    combined_validation_history.extend(validation_loss_history);
+    output_metadata["validation_loss_history"] = serde_json::json!(combined_validation_history);
+
+    let mut combined_step_losses = output_metadata["step_losses"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_f64().map(|v| v as f32))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    combined_step_losses.extend(step_losses);
+    output_metadata["step_losses"] = serde_json::json!(combined_step_losses);
+
+    let previous_steps = output_metadata["total_steps"].as_u64().unwrap_or(0) as usize;
+    let previous_epochs_attempted = output_metadata["epochs_attempted"]
+        .as_u64()
+        .unwrap_or(completed_epochs as u64) as usize;
+    let previous_wall_seconds = output_metadata["total_train_time_s"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let cumulative_steps = previous_steps.saturating_add(steps_completed);
+    let cumulative_epochs_attempted = previous_epochs_attempted.saturating_add(epochs_attempted);
+    output_metadata["total_steps"] = serde_json::json!(cumulative_steps);
+    output_metadata["epochs_attempted"] = serde_json::json!(cumulative_epochs_attempted);
+    output_metadata["total_train_time_s"] = serde_json::json!(previous_wall_seconds + wall_seconds);
+
+    if let Some(previous_mean) = output_metadata["step_time_ms_mean"].as_f64() {
+        if cumulative_steps > 0 {
+            output_metadata["step_time_ms_mean"] = serde_json::json!(
+                (previous_mean * previous_steps as f64 + step_time_total_ms)
+                    / cumulative_steps as f64
+            );
+        }
+    } else if let Some(mean) = step_time_ms_mean {
+        output_metadata["step_time_ms_mean"] = serde_json::json!(mean);
+    }
+    if let Some(maximum) = step_time_ms_max {
+        let previous_max = output_metadata["step_time_ms_max"].as_f64().unwrap_or(0.0);
+        output_metadata["step_time_ms_max"] =
+            serde_json::json!(previous_max.max(f64::from(maximum)));
+    }
+    if let Some(previous_mean) = output_metadata["epoch_time_s_mean"].as_f64() {
+        if cumulative_epochs_attempted > 0 {
+            output_metadata["epoch_time_s_mean"] = serde_json::json!(
+                (previous_mean * previous_epochs_attempted as f64 + epoch_time_total_s)
+                    / cumulative_epochs_attempted as f64
+            );
+        }
+    } else if let Some(mean) = epoch_time_s_mean {
+        output_metadata["epoch_time_s_mean"] = serde_json::json!(mean);
+    }
+    if let Some(maximum) = epoch_time_s_max {
+        let previous_max = output_metadata["epoch_time_s_max"].as_f64().unwrap_or(0.0);
+        output_metadata["epoch_time_s_max"] = serde_json::json!(previous_max.max(maximum));
+    }
+    if let Some(current_peak) = peak_rss_kb {
+        let previous_peak = output_metadata["peak_rss_kb"].as_u64().unwrap_or(0);
+        output_metadata["peak_rss_kb"] = serde_json::json!(previous_peak.max(current_peak));
+    }
+    if let Some(current_swap) = swap_kb {
+        output_metadata["swap_kb"] = serde_json::json!(current_swap);
+    }
+    if let Some(current_cpu) = cpu_utilization_percent {
+        let previous_cpu = output_metadata["cpu_utilization_percent"].as_f64();
+        let cumulative_wall_seconds = previous_wall_seconds + wall_seconds;
+        let cumulative_cpu = previous_cpu
+            .filter(|_| cumulative_wall_seconds > 0.0)
+            .map(|previous| {
+                (previous * previous_wall_seconds + f64::from(current_cpu) * wall_seconds)
+                    / cumulative_wall_seconds
+            })
+            .unwrap_or(f64::from(current_cpu));
+        output_metadata["cpu_utilization_percent"] = serde_json::json!(cumulative_cpu);
+    }
+
     output_metadata["epochs"] = serde_json::json!(best_epoch);
     output_metadata["continuation_initial_loss"] = serde_json::json!(initial_loss);
     output_metadata["final_loss"] = serde_json::json!(final_train_loss);
@@ -434,7 +571,7 @@ pub fn continue_training_from_checkpoint(
         serde_json::json!(output_optimizer_path.to_string_lossy().to_string());
     output_metadata["resumed_from"] = serde_json::json!(source_base.to_string_lossy().to_string());
     output_metadata["last_run_epochs"] = serde_json::json!(epochs_attempted);
-    output_metadata["epochs_attempted"] = serde_json::json!(epochs_attempted);
+    output_metadata["last_run_steps"] = serde_json::json!(steps_completed);
     output_metadata["best_epoch"] = serde_json::json!(best_epoch);
     output_metadata["early_stopped"] = serde_json::json!(stopped_early);
     output_metadata["early_stopping_patience"] = serde_json::json!(DEFAULT_PATIENCE);
